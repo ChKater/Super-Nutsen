@@ -1,0 +1,8 @@
+services:
+  nutsen-server:
+    image: ghcr.io/chkater/super-nutsen-server:latest
+    restart: unless-stopped
+    ports:
+      - "9080:9080"
+    environment:
+      PORT: "9080"

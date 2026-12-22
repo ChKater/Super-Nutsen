@@ -1,0 +1,9 @@
+.git
+.github
+.godot
+build
+assets
+client
+tests
+tools
+*.md

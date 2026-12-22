@@ -1,0 +1,178 @@
+name: Build Native and Deploy to Steam
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.8"
+  GODOT_RELEASE: 4.8-stable
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: git clone https://github.com/${{ github.repository }} .
+
+      - name: Install Godot
+        run: |
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_linux.x86_64.zip"
+          unzip -q godot.zip
+          sudo install -m 755 "Godot_v${GODOT_RELEASE}_linux.x86_64" /usr/local/bin/godot
+          rm godot.zip "Godot_v${GODOT_RELEASE}_linux.x86_64"
+          godot --version
+
+      - name: Cache export template
+        id: templates
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/godot/export_templates
+          key: godot-linux-template-v2-${{ env.GODOT_RELEASE }}
+
+      - name: Download export template
+        if: steps.templates.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_export_templates.tpz"
+          target="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$target"
+          unzip -q -j templates.tpz "templates/version.txt" "templates/linux_release.x86_64" "templates/linux_debug.x86_64" -d "$target"
+          rm templates.tpz
+          ls -la "$target"
+
+      - name: Import project
+        run: godot --headless --import
+
+      - name: Run tests
+        run: |
+          for test in tests/test_*.gd; do
+            godot --headless --script "res://$test"
+          done
+
+      - name: Export for Linux
+        run: |
+          mkdir -p build/linux
+          godot --headless --export-release "Linux" build/linux/super_nutsen.x86_64
+
+      - name: Package build
+        run: |
+          cd build/linux
+          zip -r ../../linux-build.zip .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-build
+          path: linux-build.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        run: git clone https://github.com/${{ github.repository }} .
+
+      - name: Install Godot
+        run: |
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_RELEASE }}/Godot_v${{ env.GODOT_RELEASE }}_win64.exe.zip"
+          Expand-Archive -Path godot.zip -DestinationPath .
+          Remove-Item godot.zip
+          .\Godot_v${{ env.GODOT_RELEASE }}_win64_console.exe --version
+
+      - name: Cache export template
+        id: templates
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Roaming\Godot\export_templates
+          key: godot-windows-template-v2-${{ env.GODOT_RELEASE }}
+
+      - name: Download export template
+        if: steps.templates.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o templates.tpz "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_RELEASE }}/Godot_v${{ env.GODOT_RELEASE }}_export_templates.tpz"
+          $target = "$env:APPDATA\Godot\export_templates\$($env:GODOT_VERSION).stable"
+          New-Item -ItemType Directory -Force -Path $target
+          Expand-Archive -Path templates.tpz -DestinationPath templates_tmp
+          Copy-Item templates_tmp\templates\version.txt, templates_tmp\templates\windows_release_x86_64.exe, templates_tmp\templates\windows_debug_x86_64.exe, templates_tmp\templates\windows_release_x86_64_console.exe, templates_tmp\templates\windows_debug_x86_64_console.exe -Destination $target
+          Remove-Item templates.tpz
+          Remove-Item -Recurse -Force templates_tmp
+          Get-ChildItem -Path $target
+
+      - name: Import project
+        run: |
+          .\Godot_v${{ env.GODOT_RELEASE }}_win64_console.exe --headless --import
+          if ($LASTEXITCODE -ne 0) { throw "Import failed" }
+
+      - name: Run tests
+        run: |
+          foreach ($test in Get-ChildItem tests/test_*.gd) {
+            .\Godot_v${{ env.GODOT_RELEASE }}_win64_console.exe --headless --script "res://tests/$($test.Name)"
+            if ($LASTEXITCODE -ne 0) { throw "$($test.Name) failed" }
+          }
+
+      - name: Export for Windows
+        run: |
+          New-Item -ItemType Directory -Force -Path build/windows
+          .\Godot_v${{ env.GODOT_RELEASE }}_win64_console.exe --headless --export-release "Windows" build/windows/super_nutsen.exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path build/windows/super_nutsen.exe)) { throw "Windows export failed" }
+
+      - name: Package build
+        run: |
+          Compress-Archive -Path build/windows/* -DestinationPath windows-build.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: windows-build.zip
+          if-no-files-found: error
+
+  steam:
+    needs: [linux, windows]
+    if: github.event_name != 'pull_request' && vars.STEAM_APP_ID != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: steam-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Download Linux build
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-build
+          path: steam-build/linux
+
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-build
+          path: steam-build/windows
+
+      - name: Unpack builds
+        run: |
+          for platform in linux windows; do
+            unzip -q "steam-build/$platform/$platform-build.zip" -d "steam-build/$platform"
+            rm "steam-build/$platform/$platform-build.zip"
+          done
+          chmod +x steam-build/linux/super_nutsen.x86_64
+          find steam-build -type f | sort
+
+      - name: Upload to Steam
+        uses: game-ci/steam-deploy@v3
+        with:
+          username: ${{ secrets.STEAM_USERNAME }}
+          password: ${{ secrets.STEAM_PASSWORD }}
+          configVdf: ${{ secrets.STEAM_CONFIG_VDF }}
+          appId: ${{ vars.STEAM_APP_ID }}
+          buildDescription: ${{ github.sha }}
+          rootPath: steam-build
+          depot1Path: windows
+          depot1Id: ${{ vars.STEAM_DEPOT_WINDOWS }}
+          depot2Path: linux
+          depot2Id: ${{ vars.STEAM_DEPOT_LINUX }}
+          # Empty = upload only. The default branch can't be set live via SteamCMD (Valve restriction);
+          # set a private branch such as "beta" here to go live automatically on that branch.
+          releaseBranch: ${{ vars.STEAM_BRANCH }}
